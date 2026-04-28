@@ -4,12 +4,34 @@ const cookieSession = require('cookie-session');
 const cors = require('cors');
 const { google } = require('googleapis');
 const path = require('path');
+const crypto = require('crypto');
 require('dotenv').config();
 
 const Account = require('./models/Account');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// CSRF Token Store (in-memory; in production use Redis)
+const csrfTokens = new Map();
+const MAX_CSRF_TOKENS = 10000;
+
+// Rate limiting store for login attempts
+const loginAttempts = new Map();
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_ATTEMPT_WINDOW = 15 * 60 * 1000; // 15 minutes
+const MAX_SEND_RECIPIENTS = 50;
+const MAX_LOCK_REASON_LENGTH = 255;
+
+// Security headers middleware
+app.use((req, res, next) => {
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' https://accounts.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://accounts.google.com https://www.googleapis.com");
+  next();
+});
 
 // Middleware setup
 app.use(cors({
@@ -21,16 +43,32 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Session configuration with environment-based secrets
+const sessionKeys = process.env.SESSION_KEYS
+  ? process.env.SESSION_KEYS.split(',')
+  : ['default-key-change-in-production'];
+
+if (!process.env.SESSION_KEYS) {
+  console.warn('⚠️  WARNING: SESSION_KEYS not set in environment. Using insecure default.');
+}
+
 app.use(cookieSession({
-  maxAge: 24 * 60 * 60 * 1000, // 24 hours
-  keys: (process.env.SESSION_KEYS || 'default-key').split(',')
+  maxAge: 30 * 60 * 1000, // 30 minutes for admin sessions
+  keys: sessionKeys,
+  secure: process.env.NODE_ENV === 'production',
+  httpOnly: true,
+  sameSite: 'strict'
 }));
 
 // Serve static files from public directory
 app.use(express.static(path.join(__dirname, 'static')));
 
 // MongoDB Connection with improved configuration
-const mongoUri = process.env.MONGO_URI || 'mongodb+srv://nafijrahaman2026:nafijpro++@mail-service.tirbgc7.mongodb.net/mail-service?retryWrites=true&w=majority&appName=mail-service';
+const mongoUri = process.env.MONGO_URI || process.env.MONGODB_URI;
+
+if (!mongoUri) {
+  console.error('❌ FATAL: MONGO_URI or MONGODB_URI environment variable not set');
+  process.exit(1);
+}
 
 mongoose.connect(mongoUri, {
   useNewUrlParser: true,
@@ -48,7 +86,7 @@ mongoose.connect(mongoUri, {
   console.error('   1. MongoDB Atlas IP whitelist (add 0.0.0.0/0 for all IPs)');
   console.error('   2. Database credentials are correct');
   console.error('   3. Network connectivity');
-  
+
   // Don't exit the process, let it continue with limited functionality
   console.log('⚠️  Server will continue without database functionality');
 });
@@ -94,12 +132,73 @@ const SCOPES = [
 ];
 
 /**
+ * Helper: Generate CSRF token
+ */
+function generateCSRFToken() {
+  const token = crypto.randomBytes(32).toString('hex');
+
+  // Clean up old tokens if we have too many
+  if (csrfTokens.size > MAX_CSRF_TOKENS) {
+    const firstKey = csrfTokens.keys().next().value;
+    csrfTokens.delete(firstKey);
+  }
+
+  // Set token to expire in 1 hour
+  csrfTokens.set(token, { expires: Date.now() + 3600000 });
+  return token;
+}
+
+/**
+ * Helper: Verify CSRF token
+ */
+function verifyCSRFToken(token) {
+  if (!token || !csrfTokens.has(token)) {
+    return false;
+  }
+
+  const tokenData = csrfTokens.get(token);
+  if (Date.now() > tokenData.expires) {
+    csrfTokens.delete(token);
+    return false;
+  }
+
+  // Consume token (one-time use)
+  csrfTokens.delete(token);
+  return true;
+}
+
+/**
+ * Helper: Check login rate limit
+ */
+function checkLoginRateLimit(ipOrEmail) {
+  const now = Date.now();
+
+  if (!loginAttempts.has(ipOrEmail)) {
+    loginAttempts.set(ipOrEmail, []);
+  }
+
+  const attempts = loginAttempts.get(ipOrEmail);
+
+  // Remove attempts outside the window
+  while (attempts.length > 0 && now - attempts[0] > LOGIN_ATTEMPT_WINDOW) {
+    attempts.shift();
+  }
+
+  if (attempts.length >= MAX_LOGIN_ATTEMPTS) {
+    return false; // Rate limited
+  }
+
+  attempts.push(now);
+  return true;
+}
+
+/**
  * Middleware: Check if user is admin (password-protected)
  */
 const checkAdmin = (req, res, next) => {
   if (!req.session.isAdmin) {
-    return res.status(403).json({ 
-      error: 'Access denied. Admin privileges required.' 
+    return res.status(403).json({
+      error: 'Access denied. Admin privileges required.'
     });
   }
   next();
@@ -109,43 +208,43 @@ const checkAdmin = (req, res, next) => {
  * Middleware: Check if user can access a specific Gmail account
  * Access is allowed if:
  * 1. User owns the account, OR
- * 2. Account is not premium (public access), OR  
+ * 2. Account is not premium (public access), OR
  * 3. User is admin
  */
 const checkAccess = async (req, res, next) => {
   try {
     // Check if MongoDB is connected
     if (mongoose.connection.readyState !== 1) {
-      return res.status(503).json({ 
-        error: 'Database temporarily unavailable. Please try again later.' 
+      return res.status(503).json({
+        error: 'Database temporarily unavailable. Please try again later.'
       });
     }
-    
+
     const { email } = req.params;
     const userEmail = req.session.userEmail;
     const isAdmin = req.session.isAdmin;
-    
+
     // Find the requested account in database
     const account = await Account.findOne({ email: email.toLowerCase() });
-    
+
     if (!account) {
       return res.status(404).json({ error: 'Account not found' });
     }
-    
+
     // If account is premium, only allow access to owner or admin
     if (account.isPremium) {
       const isOwner = userEmail === email.toLowerCase();
       if (!isOwner && !isAdmin) {
-        return res.status(403).json({ 
+        return res.status(403).json({
           error: 'This is a premium account. Only the owner or admin can access it.',
           isPremium: true
         });
       }
     }
-    
+
     req.account = account;
     return next();
-    
+
   } catch (error) {
     console.error('Access check error:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -199,6 +298,75 @@ function sanitizeHtml(html) {
     .replace(/<embed\b[^<]*>/gi, '')
     .replace(/<object\b[^<]*(?:(?!<\/object>)<[^<]*)*<\/object>/gi, '');
 }
+
+/**
+ * Helper: Extract attachments metadata from email payload
+ */
+function extractAttachments(payload) {
+  const attachments = [];
+
+  if (!payload) return attachments;
+
+  // Check if payload has parts (multipart message)
+  if (payload.parts) {
+    payload.parts.forEach((part, index) => {
+      // Check if part has a filename (indicates attachment)
+      if (part.filename) {
+        attachments.push({
+          id: part.partId,
+          filename: part.filename,
+          mimeType: part.mimeType,
+          size: part.body.size || 0,
+          index: index
+        });
+      }
+    });
+  }
+
+  return attachments;
+}
+
+/**
+ * Helper: Extract extended header metadata
+ */
+function extractHeaderMetadata(headers) {
+  const getHeader = (name) => headers.find(h => h.name === name)?.value || '';
+
+  return {
+    contentType: getHeader('Content-Type') || 'text/plain',
+    encoding: getHeader('Content-Transfer-Encoding') || '7bit',
+    from: getHeader('From'),
+    to: getHeader('To'),
+    cc: getHeader('Cc'),
+    bcc: getHeader('Bcc'),
+    subject: getHeader('Subject'),
+    date: getHeader('Date'),
+    messageId: getHeader('Message-ID'),
+    inReplyTo: getHeader('In-Reply-To'),
+    references: getHeader('References'),
+    mimeVersion: getHeader('MIME-Version') || '1.0'
+  };
+}
+
+// Routes
+
+/**
+ * GET /csrf-token - Generate CSRF token for forms
+ */
+app.get('/csrf-token', (req, res) => {
+  const token = generateCSRFToken();
+  res.json({ csrfToken: token });
+});
+
+/**
+ * GET /logout - Clear admin session and redirect to home
+ */
+app.get('/logout', (req, res) => {
+  req.session = null;
+  res.clearCookie('session');
+  res.clearCookie('session.sig');
+  res.json({ success: true, message: 'Logged out successfully' });
+});
 
 /**
  * GET / - Landing page
@@ -566,6 +734,23 @@ app.post('/admin/lock/:email', checkAdmin, async (req, res) => {
       unlockHistory: account.lock?.unlockHistory || []
     };
 
+    // Add audit log entry
+    if (!account.adminAuditLog) {
+      account.adminAuditLog = [];
+    }
+
+    account.adminAuditLog.push({
+      timestamp: new Date(),
+      action: 'account_locked',
+      admin: adminEmail,
+      details: `Account locked with reason: ${reason}`,
+      newValue: {
+        reason: reason,
+        expiry: expiry || null
+      },
+      status: 'success'
+    });
+
     await account.save();
 
     console.log(`🔒 Admin locked account: ${email} (reason: ${reason})`);
@@ -744,16 +929,43 @@ app.get('/admin', (req, res) => {
 });
 
 /**
- * POST /admin/login - Admin login with password
+ * POST /admin/login - Admin login with password and rate limiting
  */
 app.post('/admin/login', (req, res) => {
-  const { password } = req.body;
-  const adminPassword = process.env.ADMIN_PASSWORD || 'nafijpro++';
+  const { password, csrfToken } = req.body;
+
+  // Validate CSRF token for POST request
+  if (!csrfToken || !verifyCSRFToken(csrfToken)) {
+    return res.status(403).json({ error: 'Invalid or missing CSRF token' });
+  }
+
+  // Get client IP (useful for rate limiting)
+  const clientIP = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+
+  // Check rate limit
+  if (!checkLoginRateLimit(clientIP)) {
+    console.warn(`🚨 Login rate limit exceeded for IP: ${clientIP}`);
+    return res.status(429).json({
+      error: 'Too many login attempts. Please try again later.',
+      retryAfter: Math.ceil(LOGIN_ATTEMPT_WINDOW / 1000)
+    });
+  }
+
+  // Get admin password from environment variable
+  const adminPassword = process.env.ADMIN_PASSWORD;
+
+  if (!adminPassword) {
+    console.error('❌ ADMIN_PASSWORD environment variable not set');
+    return res.status(500).json({ error: 'Server configuration error' });
+  }
 
   if (password === adminPassword) {
     req.session.isAdmin = true;
+    req.session.adminLoginTime = Date.now();
+    console.log(`✅ Admin login successful from IP: ${clientIP}`);
     res.json({ success: true, message: 'Admin login successful' });
   } else {
+    console.warn(`⚠️  Failed admin login attempt from IP: ${clientIP}`);
     res.status(401).json({ error: 'Invalid admin password' });
   }
 });
@@ -995,6 +1207,358 @@ app.get('/sending-activity/:email', checkAdmin, async (req, res) => {
   } catch (error) {
     console.error('❌ Sending activity fetch error:', error);
     res.status(500).json({ error: 'Failed to fetch sending activity' });
+  }
+});
+
+/**
+ * GET /admin/dashboard/analytics - Get real-time dashboard statistics - Admin only
+ */
+app.get('/admin/dashboard/analytics', checkAdmin, async (req, res) => {
+  try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database temporarily unavailable'
+      });
+    }
+
+    const accounts = await Account.find({}).select({
+      email: 1,
+      isPremium: 1,
+      lock: 1,
+      createdAt: 1,
+      lastAccessed: 1,
+      sendingActivity: 1,
+      quotaConfig: 1
+    });
+
+    const totalAccounts = accounts.length;
+    const premiumAccounts = accounts.filter(a => a.isPremium).length;
+    const lockedAccounts = accounts.filter(a => a.lock?.isLocked).length;
+    const totalEmailsSent = accounts.reduce((sum, a) => sum + (a.sendingActivity?.length || 0), 0);
+
+    // Calculate sending activity in last 24 hours
+    const last24Hours = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const emailsLast24h = accounts.reduce((sum, a) => {
+      const count = (a.sendingActivity || []).filter(activity =>
+        new Date(activity.timestamp) > last24Hours
+      ).length;
+      return sum + count;
+    }, 0);
+
+    // Calculate send failures
+    const failedEmails = accounts.reduce((sum, a) => {
+      const count = (a.sendingActivity || []).filter(activity =>
+        activity.status === 'failed'
+      ).length;
+      return sum + count;
+    }, 0);
+
+    // Get accounts with quota limits
+    const accountsWithQuota = accounts.filter(a =>
+      a.quotaConfig?.dailyLimit || a.quotaConfig?.monthlyLimit
+    ).length;
+
+    // Calculate hourly send stats for heat map
+    const hourlyStats = {};
+    for (let i = 0; i < 24; i++) {
+      hourlyStats[i] = 0;
+    }
+
+    const now = new Date();
+    accounts.forEach(account => {
+      (account.sendingActivity || []).forEach(activity => {
+        const actDate = new Date(activity.timestamp);
+        // Check if activity is from today
+        if (actDate.toDateString() === now.toDateString()) {
+          const hour = actDate.getHours();
+          hourlyStats[hour]++;
+        }
+      });
+    });
+
+    res.json({
+      summary: {
+        totalAccounts,
+        premiumAccounts,
+        publicAccounts: totalAccounts - premiumAccounts,
+        lockedAccounts,
+        accountsWithQuota
+      },
+      activity: {
+        totalEmailsSent,
+        emailsLast24h,
+        failedEmails,
+        successRate: totalEmailsSent > 0 ?
+          Math.round(((totalEmailsSent - failedEmails) / totalEmailsSent) * 100) : 0
+      },
+      hourlyStats,
+      timestamp: new Date()
+    });
+
+  } catch (error) {
+    console.error('❌ Dashboard analytics error:', error);
+    res.status(500).json({ error: 'Failed to fetch analytics' });
+  }
+});
+
+/**
+ * POST /admin/account/:email/quota - Set send quota for account - Admin only
+ * Body: { dailyLimit: number or null, monthlyLimit: number or null }
+ */
+app.post('/admin/account/:email/quota', checkAdmin, async (req, res) => {
+  try {
+    const { email } = req.params;
+    const { dailyLimit, monthlyLimit } = req.body;
+    const adminEmail = req.session.userEmail || 'admin';
+
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database temporarily unavailable'
+      });
+    }
+
+    const account = await Account.findOne({ email: email.toLowerCase() });
+
+    if (!account) {
+      return res.status(404).json({ error: 'Account not found' });
+    }
+
+    // Record old values for audit
+    const previousValue = {
+      dailyLimit: account.quotaConfig?.dailyLimit,
+      monthlyLimit: account.quotaConfig?.monthlyLimit
+    };
+
+    // Update quota config
+    if (!account.quotaConfig) {
+      account.quotaConfig = {
+        dailyLimit: null,
+        monthlyLimit: null,
+        currentDayCount: 0,
+        currentMonthCount: 0,
+        lastDayReset: new Date(),
+        lastMonthReset: new Date()
+      };
+    }
+
+    account.quotaConfig.dailyLimit = dailyLimit || null;
+    account.quotaConfig.monthlyLimit = monthlyLimit || null;
+
+    // Add audit log entry
+    if (!account.adminAuditLog) {
+      account.adminAuditLog = [];
+    }
+
+    account.adminAuditLog.push({
+      timestamp: new Date(),
+      action: 'quota_set',
+      admin: adminEmail,
+      details: `Quota updated for account`,
+      previousValue: previousValue,
+      newValue: {
+        dailyLimit,
+        monthlyLimit
+      },
+      status: 'success'
+    });
+
+    await account.save();
+
+    console.log(`✅ Admin set quota for ${email}: Daily=${dailyLimit || 'unlimited'}, Monthly=${monthlyLimit || 'unlimited'}`);
+
+    res.json({
+      success: true,
+      message: `Quota updated for ${email}`,
+      quotaConfig: account.quotaConfig
+    });
+
+  } catch (error) {
+    console.error('❌ Quota set error:', error);
+    res.status(500).json({ error: 'Failed to set quota' });
+  }
+});
+
+/**
+ * GET /admin/audit-log - Get full admin audit log - Admin only
+ * Query params: email (filter by account), action (filter by action type), limit (default 100)
+ */
+app.get('/admin/audit-log', checkAdmin, async (req, res) => {
+  try {
+    const { email, action, limit = 100 } = req.query;
+
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database temporarily unavailable',
+        auditLog: []
+      });
+    }
+
+    let query = {};
+
+    if (email) {
+      query.email = new RegExp(email, 'i');
+    }
+
+    if (action) {
+      query['adminAuditLog.action'] = action;
+    }
+
+    const accounts = await Account.find(query).select({
+      email: 1,
+      adminAuditLog: 1
+    }).sort({ 'adminAuditLog.timestamp': -1 });
+
+    // Flatten and merge audit logs from all accounts
+    const auditLog = [];
+    accounts.forEach(account => {
+      (account.adminAuditLog || []).forEach(log => {
+        auditLog.push({
+          email: account.email,
+          ...log.toObject ? log.toObject() : log
+        });
+      });
+    });
+
+    // Sort by timestamp descending
+    auditLog.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+
+    // Apply limit
+    const limitedLog = auditLog.slice(0, parseInt(limit));
+
+    res.json({
+      total: auditLog.length,
+      returned: limitedLog.length,
+      auditLog: limitedLog
+    });
+
+  } catch (error) {
+    console.error('❌ Audit log fetch error:', error);
+    res.status(500).json({
+      error: 'Failed to fetch audit log',
+      auditLog: []
+    });
+  }
+});
+
+/**
+ * POST /admin/bulk-action - Perform bulk operations on accounts - Admin only
+ * Body: { action: 'lock'|'unlock', emails: [array], reason: string, expiry?: date }
+ */
+app.post('/admin/bulk-action', checkAdmin, async (req, res) => {
+  try {
+    const { action, emails, reason, expiry } = req.body;
+    const adminEmail = req.session.userEmail || 'admin';
+
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database temporarily unavailable'
+      });
+    }
+
+    if (!action || !emails || !Array.isArray(emails) || emails.length === 0) {
+      return res.status(400).json({
+        error: 'Invalid request: action and emails array required'
+      });
+    }
+
+    if (!['lock', 'unlock'].includes(action)) {
+      return res.status(400).json({
+        error: 'Invalid action. Must be "lock" or "unlock"'
+      });
+    }
+
+    if (action === 'lock' && !reason) {
+      return res.status(400).json({
+        error: 'Lock reason is required for bulk lock operation'
+      });
+    }
+
+    const results = {
+      successful: [],
+      failed: []
+    };
+
+    for (const emailAddr of emails) {
+      try {
+        const account = await Account.findOne({ email: emailAddr.toLowerCase() });
+
+        if (!account) {
+          results.failed.push({
+            email: emailAddr,
+            error: 'Account not found'
+          });
+          continue;
+        }
+
+        if (action === 'lock') {
+          account.isPremium = true;
+          account.lock = {
+            isLocked: true,
+            reason: reason,
+            actor: adminEmail,
+            timestamp: new Date(),
+            expiry: expiry ? new Date(expiry) : null,
+            unlockHistory: account.lock?.unlockHistory || []
+          };
+        } else if (action === 'unlock') {
+          if (account.lock?.isLocked) {
+            account.lock.unlockHistory.push({
+              unlockedAt: new Date(),
+              unlockedBy: adminEmail,
+              reason: reason || 'Bulk unlock operation'
+            });
+          }
+          account.isPremium = false;
+          account.lock = {
+            isLocked: false,
+            reason: null,
+            actor: null,
+            timestamp: null,
+            expiry: null,
+            unlockHistory: account.lock?.unlockHistory || []
+          };
+        }
+
+        // Add audit log
+        if (!account.adminAuditLog) {
+          account.adminAuditLog = [];
+        }
+
+        account.adminAuditLog.push({
+          timestamp: new Date(),
+          action: `account_${action}ed`,
+          admin: adminEmail,
+          details: `Bulk ${action} operation`,
+          status: 'success'
+        });
+
+        await account.save();
+        results.successful.push({ email: emailAddr, action });
+
+      } catch (error) {
+        results.failed.push({
+          email: emailAddr,
+          error: error.message
+        });
+      }
+    }
+
+    console.log(`📋 Admin performed bulk ${action} operation on ${results.successful.length} accounts`);
+
+    res.json({
+      success: true,
+      action,
+      results,
+      summary: {
+        total: emails.length,
+        successful: results.successful.length,
+        failed: results.failed.length
+      }
+    });
+
+  } catch (error) {
+    console.error('❌ Bulk action error:', error);
+    res.status(500).json({ error: 'Failed to perform bulk action' });
   }
 });
 

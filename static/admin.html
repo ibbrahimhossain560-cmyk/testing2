@@ -238,10 +238,99 @@
                 </div>
             </div>
 
+            <!-- Quota Configuration Section -->
+            <div class="mailpro-card">
+                <h2 class="mailpro-admin-section-title">Send Quota Configuration</h2>
+                <div id="quotaConfigContainer" style="display: none;">
+                    <div class="mailpro-form-section">
+                        <div class="mailpro-form-row">
+                            <div class="mailpro-form-group">
+                                <label for="quotaEmail" class="mailpro-label">Account Email:</label>
+                                <select id="quotaEmail" class="mailpro-form-control" aria-label="Select account for quota configuration">
+                                    <option value="">-- Select an account --</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="mailpro-form-row">
+                            <div class="mailpro-form-group">
+                                <label for="quotaDailyLimit" class="mailpro-label">Daily Send Limit (0 = unlimited):</label>
+                                <input type="number" id="quotaDailyLimit" class="mailpro-form-control" placeholder="e.g. 100" min="0" aria-label="Daily send limit">
+                            </div>
+                            <div class="mailpro-form-group">
+                                <label for="quotaMonthlyLimit" class="mailpro-label">Monthly Send Limit (0 = unlimited):</label>
+                                <input type="number" id="quotaMonthlyLimit" class="mailpro-form-control" placeholder="e.g. 1000" min="0" aria-label="Monthly send limit">
+                            </div>
+                        </div>
+
+                        <div class="mailpro-form-row">
+                            <button class="mailpro-btn mailpro-btn-primary mailpro-btn-full" onclick="setAccountQuota()" aria-label="Apply quota configuration">Set Quota</button>
+                            <button class="mailpro-btn mailpro-btn-secondary mailpro-btn-full" onclick="resetQuotaForm()" aria-label="Reset quota form">Reset</button>
+                        </div>
+
+                        <div id="quotaMessage" class="mailpro-message" role="status" aria-live="polite"></div>
+                    </div>
+                </div>
+                <div id="noQuotaSelected" style="text-align: center; color: #64748b; padding: 2rem;">
+                    Select an account to configure send quotas
+                </div>
+            </div>
+
+            <!-- Audit Log Section -->
+            <div class="mailpro-card">
+                <h2 class="mailpro-admin-section-title">Admin Audit Log</h2>
+                <div class="mailpro-form-section">
+                    <div class="mailpro-form-row">
+                        <div class="mailpro-form-group">
+                            <label for="auditFilterEmail" class="mailpro-label">Filter by Email:</label>
+                            <input type="text" id="auditFilterEmail" class="mailpro-form-control" placeholder="Search email (optional)" aria-label="Filter audit log by email">
+                        </div>
+                        <div class="mailpro-form-group">
+                            <label for="auditFilterAction" class="mailpro-label">Filter by Action:</label>
+                            <select id="auditFilterAction" class="mailpro-form-control" aria-label="Filter audit log by action type">
+                                <option value="">-- All Actions --</option>
+                                <option value="account_locked">Account Locked</option>
+                                <option value="account_unlocked">Account Unlocked</option>
+                                <option value="quota_set">Quota Set</option>
+                                <option value="quota_updated">Quota Updated</option>
+                                <option value="bulk_operation">Bulk Operation</option>
+                            </select>
+                        </div>
+                        <div class="mailpro-form-group">
+                            <label for="auditLimit" class="mailpro-label">Limit:</label>
+                            <input type="number" id="auditLimit" class="mailpro-form-control" value="100" min="10" max="1000" aria-label="Audit log result limit">
+                        </div>
+                    </div>
+
+                    <div class="mailpro-form-row">
+                        <button class="mailpro-btn mailpro-btn-primary mailpro-btn-full" onclick="loadAuditLog()" aria-label="Load audit log with filters">Load Audit Log</button>
+                    </div>
+                </div>
+
+                <div class="mailpro-table-container">
+                    <table id="auditLogTable" role="grid" aria-label="Admin audit log table">
+                        <thead>
+                            <tr>
+                                <th role="columnheader">Timestamp</th>
+                                <th role="columnheader">Account Email</th>
+                                <th role="columnheader">Action</th>
+                                <th role="columnheader">Admin</th>
+                                <th role="columnheader">Details</th>
+                                <th role="columnheader">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="auditLogBody">
+                            <tr>
+                                <td colspan="6" class="mailpro-loading">Click "Load Audit Log" to view admin actions</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
             <!-- Rate Limiting & Account Details -->
             <div class="mailpro-card">
                 <h2 class="mailpro-admin-section-title">Rate Limiting & Account Details</h2>
-                <div id="accountDetailsContainer" style="display: none;">
                     <div class="mailpro-details-grid">
                         <div class="mailpro-detail-item">
                             <div class="mailpro-detail-label">Email:</div>
@@ -888,12 +977,207 @@
             }
         });
 
+        /**
+         * Load audit log
+         */
+        async function loadAuditLog() {
+            const email = document.getElementById('auditFilterEmail').value;
+            const action = document.getElementById('auditFilterAction').value;
+            const limit = document.getElementById('auditLimit').value;
+
+            const params = new URLSearchParams();
+            if (email) params.append('email', email);
+            if (action) params.append('action', action);
+            params.append('limit', limit);
+
+            const tbody = document.getElementById('auditLogBody');
+            tbody.innerHTML = '<tr><td colspan="6" class="mailpro-loading">Loading audit log...</td></tr>';
+
+            try {
+                const response = await fetch(`/admin/audit-log?${params.toString()}`, {
+                    credentials: 'include'
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+
+                const data = await response.json();
+                const logs = data.auditLog || [];
+
+                if (logs.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #64748b; padding: 1rem;">No audit log entries found</td></tr>';
+                    return;
+                }
+
+                tbody.innerHTML = logs.map(log => `
+                    <tr>
+                        <td class="mailpro-date">${formatDate(log.timestamp)}</td>
+                        <td class="mailpro-email">${log.email}</td>
+                        <td>
+                            <span class="mailpro-status mailpro-status-${getActionStatusClass(log.action)}">
+                                ${formatActionName(log.action)}
+                            </span>
+                        </td>
+                        <td>${log.admin || 'system'}</td>
+                        <td style="font-size: 0.875rem;">${log.details || '-'}</td>
+                        <td>
+                            <span style="color: ${log.status === 'success' ? '#10b981' : '#ef4444'};">
+                                ${log.status === 'success' ? '✓' : '✗'} ${log.status}
+                            </span>
+                        </td>
+                    </tr>
+                `).join('');
+
+            } catch (error) {
+                console.error('Error loading audit log:', error);
+                tbody.innerHTML = '<tr><td colspan="6" class="mailpro-error">Failed to load audit log: ' + error.message + '</td></tr>';
+            }
+        }
+
+        /**
+         * Get action status class for styling
+         */
+        function getActionStatusClass(action) {
+            if (action.includes('lock')) return 'danger';
+            if (action.includes('unlock')) return 'success';
+            if (action.includes('quota')) return 'warning';
+            if (action.includes('bulk')) return 'info';
+            return 'default';
+        }
+
+        /**
+         * Format action name for display
+         */
+        function formatActionName(action) {
+            return action.replace(/_/g, ' ').toUpperCase();
+        }
+
+        /**
+         * Set quota for an account
+         */
+        async function setAccountQuota() {
+            const email = document.getElementById('quotaEmail').value;
+            let dailyLimit = parseInt(document.getElementById('quotaDailyLimit').value);
+            let monthlyLimit = parseInt(document.getElementById('quotaMonthlyLimit').value);
+
+            if (!email) {
+                showQuotaMessage('Please select an account', 'error');
+                return;
+            }
+
+            if (isNaN(dailyLimit) || dailyLimit === 0) dailyLimit = null;
+            if (isNaN(monthlyLimit) || monthlyLimit === 0) monthlyLimit = null;
+
+            try {
+                const response = await fetch(`/admin/account/${encodeURIComponent(email)}/quota`, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        dailyLimit,
+                        monthlyLimit
+                    })
+                });
+
+                const result = await response.json();
+
+                if (response.ok) {
+                    showQuotaMessage(`Quota updated successfully for ${email}`, 'success');
+                    setTimeout(() => {
+                        loadAccounts();
+                        resetQuotaForm();
+                    }, 1500);
+                } else {
+                    showQuotaMessage(result.error || 'Failed to set quota', 'error');
+                }
+
+            } catch (error) {
+                console.error('Error setting quota:', error);
+                showQuotaMessage('Error: ' + error.message, 'error');
+            }
+        }
+
+        /**
+         * Show quota message
+         */
+        function showQuotaMessage(text, type = 'success') {
+            const messageDiv = document.getElementById('quotaMessage');
+            messageDiv.className = `mailpro-message mailpro-message-${type}`;
+            messageDiv.textContent = text;
+            messageDiv.style.display = 'block';
+
+            if (type === 'success') {
+                setTimeout(() => {
+                    messageDiv.style.display = 'none';
+                }, 5000);
+            }
+        }
+
+        /**
+         * Reset quota form
+         */
+        function resetQuotaForm() {
+            document.getElementById('quotaDailyLimit').value = '';
+            document.getElementById('quotaMonthlyLimit').value = '';
+            document.getElementById('quotaMessage').style.display = 'none';
+        }
+
+        /**
+         * Populate quota email dropdown
+         */
+        function populateQuotaDropdown(accounts) {
+            const dropdown = document.getElementById('quotaEmail');
+            dropdown.innerHTML = '<option value="">-- Select an account --</option>' +
+                accounts.map(acc => `<option value="${acc.email}">${acc.email}</option>`).join('');
+        }
+
+        /**
+         * Load admin dashboard analytics
+         */
+        async function loadDashboardAnalytics() {
+            try {
+                const response = await fetch('/admin/dashboard/analytics', {
+                    credentials: 'include'
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+
+                const data = await response.json();
+                console.log('Dashboard analytics loaded:', data);
+                // Store for potential UI updates
+                window.dashboardAnalytics = data;
+
+            } catch (error) {
+                console.error('Error loading dashboard analytics:', error);
+            }
+        }
+
+        // Wrap original loadAccounts to also populate quota dropdown
+        const _originalLoadAccounts = loadAccounts.bind(this);
+        loadAccounts = async function() {
+            await _originalLoadAccounts();
+            populateQuotaDropdown(allAccounts);
+            loadDashboardAnalytics();
+        };
+
         // Auto-refresh every 30 seconds
         setInterval(() => {
             if (isLoggedIn) {
                 loadAccounts();
             }
         }, 30000);
+
+        // Auto-refresh analytics every 60 seconds
+        setInterval(() => {
+            if (isLoggedIn) {
+                loadDashboardAnalytics();
+            }
+        }, 60000);
     </script>
 
     <script src="global.js" defer></script>
